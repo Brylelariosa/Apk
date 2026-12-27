@@ -1,6 +1,10 @@
 # Restored from the log of run 1970 (the last successful Rust build, VoxelSandbox-rust-7).
 # Every command and every action input below is copied from that log. Not visible in a log, so inferred:
 # the trigger (`on:`), the secret names, step names/ids and the `if:` conditions.
+#
+# Added since that run; no restored line is changed:
+#   * if app/build.gradle(.kts) names an ndkVersion, that NDK is installed and used, by cargo-ndk too;
+#   * if the project has Python or Kotlin tests, they run after the APK has been uploaded.
 name: Build APK
 
 on:
@@ -92,6 +96,21 @@ jobs:
           PROJECT_DIR=$(dirname "$RESULT")
           echo "Found project at: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> $GITHUB_OUTPUT
+
+      # A project with native code names its NDK in app/build.gradle(.kts); RustForge3D compiles its Python host so.
+      - name: Use the NDK the project asks for
+        run: |
+          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
+          NDK_VER=$(grep -hE '^[[:space:]]*ndkVersion' "$PROJECT_DIR"/app/build.gradle* 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          if [ -z "$NDK_VER" ]; then
+            echo "The project names no ndkVersion"
+            exit 0
+          fi
+          if [ ! -d "$ANDROID_SDK_ROOT/ndk/$NDK_VER" ]; then
+            sdkmanager --install "ndk;$NDK_VER"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VER" >> $GITHUB_ENV
+          echo "NDK for Gradle: $NDK_VER"
 
       - name: Detect a Rust crate
         id: rust
@@ -302,6 +321,24 @@ jobs:
           path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/mapping/${{ steps.apk.outputs.apk_type }}/mapping.txt
           retention-days: 30
           if-no-files-found: warn
+
+      # Tests come after the uploads: a failure turns the run red without withholding the APK.
+      - name: Set up Python for the script tests
+        id: python
+        if: hashFiles('extracted/**/tests/python/*.py') != ''
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14' # the version the app embeds
+
+      - name: Python script tests
+        if: steps.python.outcome == 'success'
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: python -m unittest discover -s tests/python -v
+
+      - name: Kotlin unit tests
+        if: ${{ !cancelled() && steps.apk.outcome == 'success' && hashFiles('extracted/**/app/src/test/**') != '' }}
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: ./gradlew testDebugUnitTest --no-daemon --configuration-cache --build-cache --parallel -PrustPrebuilt=true
 
       - name: Clean up - delete zip after the build
         if: always()
